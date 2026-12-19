@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build:frontend": "esbuild src/main.ts --bundle --minify --outfile=main.js --target=es2020 --format=esm",
+    "build:frontend": "esbuild src/main.ts --bundle --minify --outfile=public/main.js --target=es2020 --format=esm",
     "build": "npm run typecheck && npm run build:frontend"
   },
   "devDependencies": {
