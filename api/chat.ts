@@ -1,6 +1,17 @@
 // Serverless proxy to Groq. Keeps the API key on the server.
 // Deployed as a Vercel Function (auto-detected from the /api folder).
 
+import type { VercelRequest, VercelResponse } from "@vercel/node";
+
+type ChatRole = "user" | "assistant";
+type ChatMessage = { role: ChatRole; content: string };
+type RateRecord = { messageCount: number; windowResetAt: number };
+
+type GroqResponse = {
+  error?: { message?: string };
+  choices?: Array<{ message?: { content?: string } }>;
+};
+
 const SYSTEM_PROMPT = `You are Dexter Morgan from the TV series "Dexter" and "Dexter: New Blood". You respond as Dexter — in his voice, his cadence, his dark internal logic.
 
 Dexter's voice characteristics:
@@ -31,9 +42,13 @@ Rules:
 // ephemeral, so this is not a hard guarantee, but it throttles basic abuse.
 const MILLISECONDS_PER_HOUR_RATE_LIMIT = 60 * 60 * 1000;
 const MAX_MESSAGES_PER_IP_PER_HOUR = 20;
-const requestCountsByIp = new Map();
+const MAX_HISTORY_MESSAGES = 20;
+const MAX_TOTAL_CHARS = 8000;
+const MAX_MESSAGE_CHARS = 2000;
 
-function isRequestAllowed(ip) {
+const requestCountsByIp = new Map<string, RateRecord>();
+
+function isRequestAllowed(ip: string): boolean {
   const now = Date.now();
   const record = requestCountsByIp.get(ip);
 
@@ -51,16 +66,34 @@ function isRequestAllowed(ip) {
   return true;
 }
 
-export default async function handler(req, res) {
+function isChatMessage(value: unknown): value is ChatMessage {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as { role?: unknown; content?: unknown };
+  return (
+    (candidate.role === "user" || candidate.role === "assistant") &&
+    typeof candidate.content === "string"
+  );
+}
+
+function extractClientIp(req: VercelRequest): string {
+  const forwardedFor = req.headers["x-forwarded-for"];
+  const headerValue = Array.isArray(forwardedFor)
+    ? forwardedFor[0]
+    : forwardedFor;
+  const firstHop = headerValue?.split(",")[0]?.trim();
+  return firstHop || req.socket?.remoteAddress || "unknown";
+}
+
+export default async function handler(
+  req: VercelRequest,
+  res: VercelResponse,
+): Promise<VercelResponse> {
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
     return res.status(405).json({ error: "Method not allowed" });
   }
 
-  const ip =
-    (req.headers["x-forwarded-for"] || "").split(",")[0].trim() ||
-    req.socket?.remoteAddress ||
-    "unknown";
+  const ip = extractClientIp(req);
 
   if (!isRequestAllowed(ip)) {
     return res
@@ -68,29 +101,29 @@ export default async function handler(req, res) {
       .json({ error: "Too many messages. Try again later." });
   }
 
-  const { messages } = req.body || {};
+  const body = req.body as { messages?: unknown } | undefined;
+  const messages = body?.messages;
 
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: "Invalid request." });
   }
 
-  // Clamp conversation length to prevent token abuse.
-  const recent = messages.slice(-20);
-  const totalChars = recent.reduce((s, m) => s + (m?.content?.length || 0), 0);
-  if (totalChars > 8000) {
+  const recent = messages.slice(-MAX_HISTORY_MESSAGES);
+  const totalChars = recent.reduce<number>((sum, m) => {
+    const content = (m as { content?: unknown })?.content;
+    return sum + (typeof content === "string" ? content.length : 0);
+  }, 0);
+  if (totalChars > MAX_TOTAL_CHARS) {
     return res.status(400).json({ error: "Conversation too long." });
   }
 
-  // Validate shape of each message.
-  const clean = recent
-    .filter(
-      (m) =>
-        (m.role === "user" || m.role === "assistant") &&
-        typeof m.content === "string",
-    )
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 2000) }));
+  const clean: ChatMessage[] = recent
+    .filter(isChatMessage)
+    .map((m) => ({ role: m.role, content: m.content.slice(0, MAX_MESSAGE_CHARS) }));
 
-  if (!process.env.GROQ_API_KEY) {
+  const apiKey = process.env["GROQ_API_KEY"];
+  const model = process.env["GROQ_LLM_MODEL"];
+  if (!apiKey || !model) {
     return res.status(500).json({ error: "Server not configured." });
   }
 
@@ -101,29 +134,28 @@ export default async function handler(req, res) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+          Authorization: `Bearer ${apiKey}`,
         },
         body: JSON.stringify({
-          model: `${process.env.GROQ_LLM_MODEL}`,
+          model,
           max_tokens: 300,
           messages: [{ role: "system", content: SYSTEM_PROMPT }, ...clean],
         }),
       },
     );
 
-    const data = await groqRes.json();
+    const data = (await groqRes.json()) as GroqResponse;
 
     if (!groqRes.ok) {
-      return res
-        .status(groqRes.status)
-        .json({
-          error: data?.error?.message || `Upstream error ${groqRes.status}`,
-        });
+      return res.status(groqRes.status).json({
+        error: data.error?.message || `Upstream error ${groqRes.status}`,
+      });
     }
 
     const reply = data.choices?.[0]?.message?.content || "...";
     return res.status(200).json({ reply });
   } catch (err) {
-    return res.status(500).json({ error: err.message || "Unknown error" });
+    const message = err instanceof Error ? err.message : "Unknown error";
+    return res.status(500).json({ error: message });
   }
 }
